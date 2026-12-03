@@ -1,0 +1,30 @@
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+
+# 虚拟环境
+venv/
+.venv/
+env/
+ENV/
+
+# 日志
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 测试与检查工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / 操作系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
