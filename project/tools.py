@@ -5,6 +5,8 @@
 - ``get_assignments``：按课程、截止日期区间和状态查询作业记录。
 - ``get_tasks``：按状态、课程查询待办任务及完成情况。
 - ``create_task``：只校验任务参数并返回待确认草稿，不写入数据库。
+- ``update_task``：只校验更新参数并返回待确认草稿，不写入数据库。
+- ``delete_task``：只校验任务是否存在并返回删除前摘要，不执行删除。
 
 本模块不包含 Agent 主循环、模型调用或对话逻辑。
 """
@@ -20,7 +22,13 @@ except ImportError:  # 允许在 project 目录内直接导入
     from db import get_connection
 
 
-__all__ = ["get_assignments", "get_tasks", "create_task"]
+__all__ = [
+    "get_assignments",
+    "get_tasks",
+    "create_task",
+    "update_task",
+    "delete_task",
+]
 
 STATUSES = ("待完成", "进行中", "已完成")
 PRIORITIES = ("高", "中", "低")
@@ -282,6 +290,225 @@ def create_task(
             "priority": priority_value,
         },
     }
+
+
+def update_task(
+    task_id: int | str | None = None,
+    title: str | None = None,
+    course: str | None = None,
+    due_at: str | None = None,
+    priority: str | None = None,
+    status: str | None = None,
+) -> dict:
+    """校验任务更新参数，返回待用户确认的草稿。
+
+    本函数不会写入数据库。真正更新由 Agent 在用户输入 yes 后执行。
+    只更新显式提供的字段，至少需要提供一个可更新字段。
+    """
+    fields: dict[str, str] = {}
+    task_id_value = _normalize_task_id(task_id, fields)
+    changes: dict[str, str] = {}
+
+    title_value = _clean_update_text(
+        title, "title", fields, 100, "任务名称不能为空",
+        "任务名称不能超过 100 个字符",
+    )
+    if title_value is not None:
+        changes["title"] = title_value
+
+    course_value = _clean_update_text(
+        course, "course", fields, 60, "所属课程不能为空",
+        "所属课程不能超过 60 个字符",
+    )
+    if course_value is not None:
+        changes["course"] = course_value
+
+    due_at_value = _clean_update_due_at(due_at, fields)
+    if due_at_value is not None:
+        changes["due_at"] = due_at_value
+
+    if priority is not None:
+        if not isinstance(priority, str):
+            fields["priority"] = "必须为字符串"
+        else:
+            priority_value = priority.strip()
+            if priority_value not in PRIORITIES:
+                fields["priority"] = f"必须为：{' / '.join(PRIORITIES)}"
+            else:
+                changes["priority"] = priority_value
+
+    if status is not None:
+        if not isinstance(status, str):
+            fields["status"] = "必须为字符串"
+        else:
+            status_value = status.strip()
+            if status_value not in STATUSES:
+                fields["status"] = f"必须为：{' / '.join(STATUSES)}"
+            else:
+                changes["status"] = status_value
+
+    if not changes and not fields:
+        fields["changes"] = "至少提供一个要更新的字段"
+
+    if fields:
+        return _error("参数校验失败", fields=fields)
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT id, title, course, due_date, priority, status
+            FROM tasks
+            WHERE id = ?
+            """,
+            (task_id_value,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        return _error("数据库查询失败", detail=str(exc))
+    finally:
+        conn.close()
+
+    if row is None:
+        return {
+            "ok": False,
+            "error": "任务不存在",
+            "task_id": task_id_value,
+        }
+
+    before = {
+        "id": row["id"],
+        "title": row["title"],
+        "course": row["course"],
+        "due_at": row["due_date"],
+        "priority": row["priority"],
+        "status": row["status"],
+    }
+    after = dict(before)
+    after.update(changes)
+
+    return {
+        "ok": True,
+        "requires_confirmation": True,
+        "confirmed": False,
+        "message": "参数校验通过，尚未更新数据库；请取得用户确认后再执行保存。",
+        "task_id": task_id_value,
+        "before": before,
+        "changes": changes,
+        "task": after,
+    }
+
+
+def delete_task(task_id: int | str | None = None) -> dict:
+    """校验任务是否存在，返回待用户确认的删除草稿。
+
+    本函数不会删除数据库记录。真正删除由 Agent 在用户输入 yes 后执行。
+    """
+    fields: dict[str, str] = {}
+    task_id_value = _normalize_task_id(task_id, fields)
+    if fields:
+        return _error("参数校验失败", fields=fields)
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT id, title, course, due_date, priority, status
+            FROM tasks
+            WHERE id = ?
+            """,
+            (task_id_value,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        return _error("数据库查询失败", detail=str(exc))
+    finally:
+        conn.close()
+
+    if row is None:
+        return {
+            "ok": False,
+            "error": "任务不存在",
+            "task_id": task_id_value,
+        }
+
+    task = {
+        "id": row["id"],
+        "title": row["title"],
+        "course": row["course"],
+        "due_at": row["due_date"],
+        "priority": row["priority"],
+        "status": row["status"],
+    }
+
+    return {
+        "ok": True,
+        "requires_confirmation": True,
+        "confirmed": False,
+        "message": "参数校验通过，尚未删除任务；请取得用户确认后再执行删除。",
+        "task_id": task_id_value,
+        "task": task,
+    }
+
+
+def _normalize_task_id(value, fields: dict[str, str]) -> int | None:
+    """把 task_id 规整为正整数，非法时写入 fields。"""
+    if value is None or isinstance(value, bool):
+        fields["task_id"] = "任务 ID 必须为正整数"
+        return None
+
+    if isinstance(value, int):
+        task_id = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        task_id = int(value.strip())
+    else:
+        fields["task_id"] = "任务 ID 必须为正整数"
+        return None
+
+    if task_id <= 0:
+        fields["task_id"] = "任务 ID 必须为正整数"
+        return None
+    return task_id
+
+
+def _clean_update_text(
+    value,
+    field: str,
+    fields: dict[str, str],
+    max_length: int,
+    empty_message: str,
+    too_long_message: str,
+) -> str | None:
+    """清洗更新时的可选文本字段；None 表示未提供。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        fields[field] = "必须为字符串"
+        return None
+    value = value.strip()
+    if not value:
+        fields[field] = empty_message
+        return None
+    if len(value) > max_length:
+        fields[field] = too_long_message
+        return None
+    return value
+
+
+def _clean_update_due_at(value, fields: dict[str, str]) -> str | None:
+    """清洗更新时的截止日期；None 表示未提供。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        fields["due_at"] = "必须为字符串"
+        return None
+    value = value.strip()
+    if not value:
+        fields["due_at"] = "请填写截止日期"
+        return None
+    parsed = _parse_date(value)
+    if parsed is None:
+        fields["due_at"] = f"必须为 {DATE_FORMAT_HINT} 格式的合法日期"
+        return None
+    return parsed.isoformat()
 
 
 def _clean_optional(

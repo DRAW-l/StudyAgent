@@ -216,3 +216,81 @@ mock_tool_error: bool = False
 - 单用户本地 SQLite 数据库，未实现登录、权限和多用户并发；
 - 需要可用的 DeepSeek API Key 和网络；模型或接口异常时返回错误提示，不编造数据；
 - 工具日志、错误信息和计划结果仅供本地实验与演示使用。
+
+---
+
+## 7. 2026-12-10 增量开发：update_task 与 delete_task
+
+### 7.1 开发目标
+
+在原有 StudyAgent 命令行 Agent 上增量增加任务更新和任务删除能力，与已有的 `create_task` 一起形成“增、删、改”任务管理闭环。要求不破坏原有工具、Agent 循环、`yes` 确认机制、日志和测试流程，不修改数据库表结构。
+
+### 7.2 新增工具
+
+| 工具名 | 功能 | 写入数据库的时机 |
+|---|---|---|
+| `update_task` | 按 `task_id` 更新已有任务的 `title`、`course`、`due_at`、`priority`、`status` | 工具只返回草稿；用户输入 `yes` 后由 Agent 执行 UPDATE |
+| `delete_task` | 按 `task_id` 删除单个任务 | 工具只返回删除前摘要；用户输入 `yes` 后由 Agent 执行 DELETE |
+
+原有 `create_task` 仍保持“只校验并返回待确认草稿”的行为。
+
+### 7.3 核心约束
+
+- **变更操作必须用户确认**：创建、更新、删除都不能由模型直接写库；Agent 在终端展示摘要或修改前后内容，只有用户输入 `yes` 才执行实际数据库操作。
+- 输入其他内容（包括 `exit`、空输入）一律取消，不修改数据库。
+- `update_task` 只有在结果 `updated=true` 时才算更新成功；`delete_task` 只有在结果 `deleted=true` 时才算删除成功。
+- 失败时返回明确错误，不伪造执行成功；用户取消时返回 `cancelled=true`。
+- `task_id` 不存在、参数非法、工具超时、数据库执行失败都必须被明确处理。
+- 保持原有工具日志：终端 `[工具日志]` 与 `project/agent.log` 双路记录。
+
+### 7.4 关键实现要点
+
+1. 在 `project/tools.py` 新增：
+   - `update_task`：校验 `task_id`、标题、课程、日期、优先级和状态，查询任务当前值，返回 `before`、`changes`、`task` 预览；不写库。
+   - `delete_task`：校验 `task_id` 并确认任务存在，返回删除前任务快照；不删除。
+   - `_normalize_task_id`、`_clean_update_text`、`_clean_update_due_at`：任务 ID、文本字段和日期字段校验。
+2. 在 `project/agent.py` 新增：
+   - `TOOL_SCHEMAS` 中的 `update_task`、`delete_task` Schema；
+   - `TOOL_FUNCTIONS` 注册两个新工具；
+   - `save_confirmed_update`、`save_confirmed_delete`：用户确认后的实际 UPDATE / DELETE；
+   - `_handle_update_task_confirmation`、`_handle_delete_task_confirmation`：终端摘要、`yes` 读取、结果回传；
+   - `execute_tool_call` 新分支：先校验/预览，再进入确认流程。
+3. 系统提示词加入新工具说明和规则：
+   - 更新必须调用 `update_task`；
+   - 删除必须调用 `delete_task`；
+   - 两者都必须等待用户 `yes`，禁止自动或批量操作；
+   - 失败/取消时不得声称操作成功。
+4. 扩展调试开关：
+   - `mock_tool_error=True` 时，`update_task`/`delete_task` 模拟工具超时；
+   - 默认 `False`，不影响正常业务。
+5. 数据库复用现有 `tasks` 表：
+   - 不修改表结构、索引和 `database/init_db.sql`；
+   - 更新只修改显式提供的字段并刷新 `updated_at`；
+   - 删除一次只针对一个 `task_id`，不支持批量删除。
+6. 异常处理：
+   - `task_id` 不存在：返回 `ok=false, error="任务不存在"`，不进入确认；
+   - 参数非法：返回 `ok=false, error="参数校验失败", fields=...`；
+   - 工具超时：返回工具超时错误，不写库；
+   - 数据库连接/执行失败：返回 `ok=false`、`updated/deleted=false` 和明确错误，不伪造成功。
+
+### 7.5 验证记录
+
+使用临时 SQLite 数据库验证：
+
+- 5 个工具均注册：`get_assignments`、`get_tasks`、`create_task`、`update_task`、`delete_task`；
+- 更新成功：数据库数量不变，指定字段正确变化；
+- 取消更新：数据库不变；
+- 删除成功：任务数量减少 1；
+- 取消删除：数据库不变；
+- `task_id` 不存在：不触发确认、不写库；
+- 非法状态/优先级/日期：返回字段级错误；
+- `mock_tool_error=True`：更新/删除模拟超时，不写库；
+- 原 `create_task` 回归测试通过，仍按 `yes` 确认后写入。
+
+### 7.6 本次变更说明
+
+- 代码实现阶段只修改了 `project/tools.py` 和 `project/agent.py`；
+- 代码实现阶段未修改 `docs/` 下的 Markdown 文档；工具接口文档在后续单独步骤更新；
+- 未修改 `database/init_db.sql`；
+- 未修改数据库表结构；
+- 第 6 节原有的“没有实现 delete/update 工具”是本次增量前的历史记录；本增量已补充更新和删除能力，但仍严格遵守用户 `yes` 确认约束。
